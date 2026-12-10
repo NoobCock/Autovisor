@@ -16,6 +16,7 @@ from modules.tasks import (
     wait_until_verification_hidden,
 )
 from modules.utils import get_video_attr, run_on
+from modules.ai_popup import dismiss_ai_assistant_popup
 from modules.fusion_adapter import FusionAdapter
 from modules.video_state import (
     COURSE_VIDEO_SELECTOR,
@@ -47,6 +48,12 @@ async def _wait_for_duration(page: Page):
         if await has_visible_verification(page):
             wait_start = time.monotonic()
             await wait_until_verification_hidden(page)
+            waited = time.monotonic() - wait_start
+            deadline += waited
+            paused_time += waited
+            continue
+        wait_start = time.monotonic()
+        if await dismiss_ai_assistant_popup(page):
             waited = time.monotonic() - wait_start
             deadline += waited
             paused_time += waited
@@ -104,6 +111,10 @@ async def learn_lesson(
                     平台进度=f"{last_catalog_progress}%",
                 )
                 synced_to_catalog = False
+                retry_count = 0
+                last_activity = time.monotonic()
+                continue
+            if await dismiss_ai_assistant_popup(page):
                 retry_count = 0
                 last_activity = time.monotonic()
                 continue
@@ -225,6 +236,10 @@ async def learn_lesson(
                         )
                         retry_count = 0
                         synced_to_catalog = False
+                        last_activity = time.monotonic()
+                        continue
+                    if await dismiss_ai_assistant_popup(page):
+                        retry_count = 0
                         last_activity = time.monotonic()
                         continue
                     if await has_visible_element(page, (".topic-title",)):
@@ -356,6 +371,9 @@ async def review_lesson(
                     模块="复习进度",
                     耗时=f"{time.time() - wait_start:.1f}s",
                 )
+                last_activity = time.monotonic()
+                continue
+            if await dismiss_ai_assistant_popup(page):
                 last_activity = time.monotonic()
                 continue
             if await has_visible_element(page, (".topic-title",)):

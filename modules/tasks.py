@@ -7,6 +7,7 @@ from modules.configs import Config
 from modules.utils import get_video_attr, display_window, hide_window, run_on
 from playwright._impl._errors import TargetClosedError
 from modules.logger import Logger
+from modules.ai_popup import dismiss_ai_assistant_popup, has_visible_ai_popup
 from modules.click_captcha import solve_click_captcha
 from modules.fusion_adapter import FusionAdapter
 from modules.slider import IN_COURSE_APPEAR_TIMEOUT_MS, slider_verify
@@ -27,6 +28,7 @@ BLOCKING_OVERLAY_SELECTORS = (
     ".ss2077-custom-dialog",
     ".ai-class-exercise-dialog",
     ".question-body",
+    "#playTopic-dialog",
 )
 PLAY_READY_SELECTOR = ".videoArea, .video-play"
 
@@ -65,8 +67,10 @@ async def has_visible_verification(page: Page) -> bool:
 
 
 async def has_blocking_overlay(page: Page) -> bool:
-    return await has_visible_verification(page) or await has_visible_element(
-        page, BLOCKING_OVERLAY_SELECTORS
+    return (
+        await has_visible_verification(page)
+        or await has_visible_element(page, BLOCKING_OVERLAY_SELECTORS)
+        or await has_visible_ai_popup(page)
     )
 
 
@@ -263,6 +267,9 @@ async def skip_questions(page: Page, event_loop) -> None:
         try:
             if "studywisdomh5.zhihuishu.com" in page.url:
                 await asyncio.sleep(2)
+                if await dismiss_ai_assistant_popup(page):
+                    event_loop.set()
+                    continue
                 if not await has_visible_element(page, (".topic-title",)):
                     continue
                 logger.warn("检测到新版课中弹题,请在浏览器中手动处理.", shift=True)
@@ -273,12 +280,18 @@ async def skip_questions(page: Page, event_loop) -> None:
                 continue
             if "wisdom-mooc.zhihuishu.com" in page.url:
                 await asyncio.sleep(2)
-                if await FusionAdapter.skip_blocking_quizzes(page):
+                if (
+                    await FusionAdapter.skip_blocking_quizzes(page)
+                    or await dismiss_ai_assistant_popup(page)
+                ):
                     event_loop.set()
                 continue
             if "stustudy/aistudy" in page.url.lower():
                 await asyncio.sleep(2)
-                if await FusionAdapter.skip_ai_exercise(page):
+                if (
+                    await FusionAdapter.skip_ai_exercise(page)
+                    or await dismiss_ai_assistant_popup(page)
+                ):
                     event_loop.set()
                     continue
                 if await has_visible_element(page, (".topic-title",)):
@@ -293,6 +306,9 @@ async def skip_questions(page: Page, event_loop) -> None:
                 logger.event("答题", 结果="跳过", 原因="课程版本不支持")
                 return
             await asyncio.sleep(2)
+            if await dismiss_ai_assistant_popup(page):
+                event_loop.set()
+                continue
             ques_element = await page.wait_for_selector(".el-scrollbar__view", state="attached", timeout=1000)
             total_ques = await ques_element.query_selector_all(".number")
             if total_ques:

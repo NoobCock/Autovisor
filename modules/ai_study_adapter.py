@@ -25,6 +25,7 @@ from modules.course_playback import (
     elapsed_minutes,
     review_lesson,
 )
+from modules.ai_popup import dismiss_ai_assistant_popup
 from modules.fusion_adapter import FusionAdapter
 from modules.lesson_navigation import (
     CatalogSelectors,
@@ -427,6 +428,12 @@ async def _learn_ai_study_video(
                     模块="ai_study视频",
                     耗时=f"{time.time() - wait_start:.1f}s",
                 )
+                retry_count = 0
+                missing_video_since = None
+                last_activity = time.monotonic()
+                continue
+
+            if await dismiss_ai_assistant_popup(page):
                 retry_count = 0
                 missing_video_since = None
                 last_activity = time.monotonic()
