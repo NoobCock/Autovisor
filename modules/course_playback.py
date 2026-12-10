@@ -41,6 +41,67 @@ async def _wait_for_topic_hidden(page: Page) -> float:
     return time.time() - wait_start
 
 
+async def get_video_identity(page: Page) -> tuple[str, float | None] | None:
+    state = await run_on(
+        page,
+        COURSE_VIDEO_SELECTOR,
+        "(el) => ({ src: el.currentSrc || el.src || '', duration: el.duration })",
+        "读取当前视频标识",
+    )
+    if not isinstance(state, dict):
+        return None
+    src = state.get("src") or ""
+    duration = state.get("duration")
+    valid_duration = duration if has_valid_duration(duration) else None
+    if not src and valid_duration is None:
+        return None
+    return src, valid_duration
+
+
+async def wait_for_video_change(
+    page: Page,
+    previous: tuple[str, float | None],
+    timeout_s: float = 4.0,
+) -> None:
+    # 切换课时后 SPA 常晚 1~3 秒才替换 <video>, 不等一下就会吃到上一课的 duration
+    prev_src, prev_duration = previous
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not page.is_closed():
+        current = await get_video_identity(page)
+        if current is None:
+            return
+        cur_src, cur_duration = current
+        if prev_src and cur_src and cur_src != prev_src:
+            return
+        if (
+            prev_duration is not None
+            and cur_duration is not None
+            and abs(cur_duration - prev_duration) > 1.0
+        ):
+            return
+        await asyncio.sleep(0.25)
+
+
+async def _get_video_state(page: Page) -> tuple[float | None, float | None, bool]:
+    state = await run_on(
+        page,
+        COURSE_VIDEO_SELECTOR,
+        """(el) => ({
+            currentTime: el.currentTime,
+            duration: el.duration,
+            ended: Boolean(el.ended),
+        })""",
+        "读取播放器状态",
+    )
+    if not isinstance(state, dict):
+        return None, None, False
+    return (
+        state.get("currentTime"),
+        state.get("duration"),
+        bool(state.get("ended")),
+    )
+
+
 async def _wait_for_duration(page: Page):
     deadline = time.monotonic() + METADATA_TIMEOUT_SECONDS
     paused_time = 0.0
@@ -158,7 +219,25 @@ async def learn_lesson(
                 retry_count = 0
                 last_activity = time.monotonic()
 
-            current_time = await get_video_attr(page, "currentTime")
+            current_time, live_duration, ended = await _get_video_state(page)
+            if has_valid_duration(live_duration):
+                if abs(live_duration - total_time) > 1.0:
+                    # 防止切课瞬间读到上一节残余时长, 后面卡死在真终点等满 120s
+                    logger.event(
+                        "视频元数据更新",
+                        原时长=f"{total_time:.1f}s",
+                        新时长=f"{live_duration:.1f}s",
+                    )
+                    if (
+                        not isinstance(current_time, (int, float))
+                        or current_time <= 15
+                        or current_time < last_video_time - 5
+                    ):
+                        synced_to_catalog = False
+                        retry_count = 0
+                        last_video_time = -1.0
+                    last_activity = time.monotonic()
+                total_time = live_duration
             if isinstance(current_time, (int, float)) and current_time > last_video_time + 0.25:
                 last_video_time = current_time
                 last_activity = time.monotonic()
@@ -219,11 +298,12 @@ async def learn_lesson(
                         [COURSE_VIDEO_SELECTOR, expected_time],
                     )
                     current_time = expected_time
+                    ended = False
                     last_video_time = expected_time
                     last_activity = time.monotonic()
                 synced_to_catalog = True
 
-                if video_at_end(current_time, total_time):
+                if ended or video_at_end(current_time, total_time):
                     await page.wait_for_timeout(3000)
                     if await has_visible_verification(page):
                         wait_start = time.time()
@@ -251,6 +331,27 @@ async def learn_lesson(
                             耗时=f"{waited:.1f}s",
                         )
                         retry_count = 0
+                        last_activity = time.monotonic()
+                        continue
+                    post_time, post_duration, post_ended = await _get_video_state(page)
+                    if has_valid_duration(post_duration) and abs(post_duration - total_time) > 1.0:
+                        logger.event(
+                            "视频元数据更新",
+                            原时长=f"{total_time:.1f}s",
+                            新时长=f"{post_duration:.1f}s",
+                        )
+                        total_time = post_duration
+                        synced_to_catalog = False
+                        retry_count = 0
+                        last_video_time = -1.0
+                        last_activity = time.monotonic()
+                        continue
+                    if (
+                        not post_ended
+                        and isinstance(post_time, (int, float))
+                        and not video_at_end(post_time, total_time)
+                    ):
+                        last_video_time = post_time
                         last_activity = time.monotonic()
                         continue
                     refreshed = await lesson_progress(current_lesson, catalog)
@@ -386,12 +487,38 @@ async def review_lesson(
                 last_activity = time.monotonic()
                 continue
 
-            current_time = await get_video_attr(page, "currentTime")
-            if video_at_end(current_time, total_time):
+            current_time, live_duration, ended = await _get_video_state(page)
+            if has_valid_duration(live_duration):
+                if abs(live_duration - total_time) > 1.0:
+                    logger.event(
+                        "视频元数据更新",
+                        模块="复习",
+                        原时长=f"{total_time:.1f}s",
+                        新时长=f"{live_duration:.1f}s",
+                    )
+                    total_time = live_duration
+                    last_video_time = -1.0
+                    last_activity = time.monotonic()
+                    if ended or (isinstance(current_time, (int, float)) and current_time > 15):
+                        await run_on(
+                            page,
+                            COURSE_VIDEO_SELECTOR,
+                            "(el) => { el.currentTime = 0; el.play().catch(() => {}); }",
+                            "重置播放进度",
+                        )
+                        current_time = 0.0
+                        ended = False
+                else:
+                    total_time = live_duration
+            if ended or video_at_end(current_time, total_time):
                 logger.event(
                     "课时完成",
                     模块="复习",
-                    播放器=f"{current_time:.0f}s",
+                    播放器=(
+                        f"{current_time:.0f}s"
+                        if isinstance(current_time, (int, float))
+                        else "未知"
+                    ),
                     暂停=f"{paused_time:.1f}s",
                 )
                 return paused_time, True, False

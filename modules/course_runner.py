@@ -3,7 +3,13 @@ from enum import Enum
 
 from playwright.async_api import Page, TimeoutError
 
-from modules.course_playback import elapsed_minutes, learn_lesson, review_lesson
+from modules.course_playback import (
+    elapsed_minutes,
+    get_video_identity,
+    learn_lesson,
+    review_lesson,
+    wait_for_video_change,
+)
 from modules.lesson_navigation import (
     CatalogSelectors,
     detect_catalog,
@@ -88,6 +94,11 @@ async def run_course(
     for index, lesson in enumerate(lessons):
         position = f"{index + 1}/{len(lessons)}"
         playback_enabled.clear()
+        prev_video = (
+            await get_video_identity(page)
+            if index > 0 and catalog.name != "ai_study"
+            else None
+        )
         if catalog.name == "ai_study":
             await dismiss_ai_study_popups(page, logger)
         try:
@@ -116,6 +127,8 @@ async def run_course(
             return CourseOutcome.FAILED
 
         await page.wait_for_timeout(1000)
+        if prev_video is not None:
+            await wait_for_video_change(page, prev_video)
         title = await get_lesson_name(page, lesson, catalog)
         logger.info(f"正在学习:{title}")
         initial_progress = await lesson_progress(lesson, catalog)
