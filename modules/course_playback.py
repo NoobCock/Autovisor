@@ -115,7 +115,7 @@ async def learn_lesson(
                 last_activity = time.monotonic()
                 continue
 
-            # 融合共享课 / AI 慕课: 随堂练习弹窗或课中练习面板自动选作答+提交。
+            # 融合共享课 / AI 慕课 / 新版智慧共享课: 随堂练习弹窗或课中练习面板自动选作答+提交。
             if catalog.handles_ai_exercise and await FusionAdapter.skip_blocking_quizzes(
                 page
             ):

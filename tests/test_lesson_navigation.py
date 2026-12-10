@@ -5,6 +5,7 @@ from modules.lesson_navigation import (
     HIKE_CATALOG,
     MOOC_CATALOG,
     WISDOM_CATALOG,
+    WISDOM_MOOC_CATALOG,
     catalog_candidates,
     has_class,
     parse_progress_value,
@@ -33,6 +34,10 @@ class LessonNavigationTests(unittest.TestCase):
             )[0],
             MOOC_CATALOG,
         )
+        self.assertIn(
+            WISDOM_MOOC_CATALOG,
+            catalog_candidates("https://wisdom-mooc.zhihuishu.com/study/index"),
+        )
         self.assertIs(
             catalog_candidates("https://studyvideoh5.zhihuishu.com/x")[0],
             WISDOM_CATALOG,
@@ -50,6 +55,16 @@ class LessonNavigationTests(unittest.TestCase):
         self.assertTrue(MOOC_CATALOG.handles_ai_exercise)
         self.assertTrue(FUSION_CATALOG.needs_expand)
         self.assertFalse(WISDOM_CATALOG.handles_ai_exercise)
+
+    def test_wisdom_mooc_catalog_covers_nested_lessons(self):
+        # 分节容器 .chapter-item 本身不是课时, 真正的课时在其 .chapter-content-second 子节点;
+        # 只有不含子节容器的 .chapter-item 才能作为独立课时。
+        self.assertIn(".chapter-content-second", WISDOM_MOOC_CATALOG.item)
+        self.assertIn(":not(:has(.chapter-content-second))", WISDOM_MOOC_CATALOG.item)
+        self.assertEqual(WISDOM_MOOC_CATALOG.active_class, "current")
+        self.assertEqual(WISDOM_MOOC_CATALOG.title, ".item-name")
+        self.assertTrue(WISDOM_MOOC_CATALOG.needs_expand)
+        self.assertTrue(WISDOM_MOOC_CATALOG.handles_ai_exercise)
 
     def test_progress_parser_clamps_and_rejects_non_finite_values(self):
         cases = {
