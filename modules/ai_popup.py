@@ -1,5 +1,11 @@
 # encoding=utf-8
-"""智慧树「AI助教小智」课中弹题弹窗检测与自动关闭。"""
+"""智慧树「AI助教小智」课中弹题弹窗检测与自动关闭。
+
+关键约束 (来自 studyvideoh5 前端 closeTest / topicClick 逻辑):
+1. 未作答的弹题不能直接关闭, 否则会弹出阻塞提示框「未做答的弹题不能关闭」;
+2. 选项与「关闭」按钮均校验 event.isTrusted 与鼠标坐标, 绝不能回退 JS el.click(),
+   否则会触发 notTrustScript() 并整页重定向回智慧树首页。
+"""
 import asyncio
 import json
 import weakref
@@ -16,7 +22,9 @@ _MARK_CLOSE = "data-autovisor-ai-close"
 _MARK_ICON = "data-autovisor-ai-icon"
 _MARK_SUBMIT = "data-autovisor-ai-submit"
 _MARK_OPT = "data-autovisor-ai-opt"
+_MARK_PAGE = "data-autovisor-ai-page"
 _MARK_NEXT = "data-autovisor-ai-next"
+_ALL_MARKS = (_MARK_CLOSE, _MARK_ICON, _MARK_SUBMIT, _MARK_OPT, _MARK_PAGE, _MARK_NEXT)
 
 _LOOP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
     weakref.WeakKeyDictionary()
@@ -62,13 +70,15 @@ const isVisible = (el) => {
         cur = cur.parentElement;
     }
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 &&
-        r.bottom > 0 && r.right > 0 &&
-        r.top < window.innerHeight && r.left < window.innerWidth;
+    return r.width > 0 && r.height > 0;
 };
 
 const isDisabled = (el) => {
     if (!el) return true;
+    const blockedAncestor = el.closest && el.closest(
+        "button:disabled, [aria-disabled='true'], .is-disabled, .disabled"
+    );
+    if (blockedAncestor) return true;
     if (el.disabled) return true;
     if ((el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
     const cls = typeof el.className === 'string' ? el.className : '';
@@ -109,8 +119,9 @@ const findAiPopupRoot = () => {
     for (const sel of modalSels) {
         for (const el of document.querySelectorAll(sel)) {
             if (!isVisible(el) || isMainShell(el)) continue;
-            if (!hasAiPopupText(el.innerText || '')) continue;
             const r = el.getBoundingClientRect();
+            if (r.bottom <= 0 || r.right <= 0) continue;
+            if (!hasAiPopupText(el.innerText || '')) continue;
             const area = r.width * r.height;
             if (area < bestArea) {
                 best = el;
@@ -158,15 +169,25 @@ const findAiPopupRoot = () => {
 _HAS_AI_POPUP_JS = f"() => {{ {_POPUP_SHARED_JS} return Boolean(findAiPopupRoot()); }}"
 
 _CLEAR_MARKS_JS = f"""() => {{
-    const attrs = {json.dumps([_MARK_CLOSE, _MARK_ICON, _MARK_SUBMIT, _MARK_OPT, _MARK_NEXT])};
+    const attrs = {json.dumps(list(_ALL_MARKS))};
     for (const a of attrs) {{
         document.querySelectorAll('[' + a + ']').forEach(el => el.removeAttribute(a));
     }}
 }}"""
 
-_INSPECT_AI_POPUP_JS = rf"""() => {{
+_HAS_UNANSWERED_ALERT_JS = f"""() => {{
     {_POPUP_SHARED_JS}
-    const attrs = {json.dumps([_MARK_CLOSE, _MARK_ICON, _MARK_SUBMIT, _MARK_OPT, _MARK_NEXT])};
+    if (hasVerifyVisible()) return false;
+    return [...document.querySelectorAll('.el-message-box__wrapper')].some(w => {{
+        if (!isVisible(w)) return false;
+        const t = norm(w.innerText || '');
+        return t.includes('未做答') || t.includes('未作答') || t.includes('不能关闭');
+    }});
+}}"""
+
+_INSPECT_AI_POPUP_JS = rf"""(visitedPages) => {{
+    {_POPUP_SHARED_JS}
+    const attrs = {json.dumps(list(_ALL_MARKS))};
     for (const a of attrs) {{
         document.querySelectorAll('[' + a + ']').forEach(el => el.removeAttribute(a));
     }}
@@ -213,9 +234,19 @@ _INSPECT_AI_POPUP_JS = rf"""() => {{
         if (/(?:^|\s)(?:is-checked|is-selected|active|isSelect|checked|selected)(?:\s|$)/.test(cls)) {{
             return true;
         }}
+        if (el.querySelector && el.querySelector('.active, .is-checked, .is-selected')) {{
+            return true;
+        }}
         const inp = el.querySelector("input[type='radio'], input[type='checkbox']");
         return Boolean(inp && inp.checked);
     }};
+
+    const isCurrentAnswered = [...root.querySelectorAll(
+        ".answer, .topic-title .error, .topic-title .right, " +
+        ".topic-item .active, .topic-option-item.active, .item-topic.active, " +
+        ".option.is-checked, .option.is-selected, .option.active, " +
+        ".el-radio.is-checked, .el-checkbox.is-checked"
+    )].some(el => isVisible(el)) || [...root.querySelectorAll("input[type='radio'], input[type='checkbox']")].some(i => i.checked);
 
     let optEl = [...root.querySelectorAll(
         ".topic-item, .option, .el-radio, .el-checkbox, [role='radio'], [role='checkbox']"
@@ -231,23 +262,38 @@ _INSPECT_AI_POPUP_JS = rf"""() => {{
     }}
     if (optEl) optEl.setAttribute({json.dumps(_MARK_OPT)}, '1');
 
+    const visited = new Set(Array.isArray(visitedPages) ? visitedPages : []);
+    const activePageEl = root.querySelector(".el-pager .number.active, .number.active");
+    const activePage = activePageEl ? norm(activePageEl.innerText) : "";
+    const pageEls = [...root.querySelectorAll(".el-pager .number, .number")].filter(
+        el => isVisible(el) && !isDisabled(el)
+    );
+    const nextPageEl = pageEls.find(el => {{
+        const t = norm(el.innerText);
+        return t && t !== activePage && !visited.has(t);
+    }});
+    if (nextPageEl) nextPageEl.setAttribute({json.dumps(_MARK_PAGE)}, '1');
+
     const nextEl = [...root.querySelectorAll(
-        "button, [role='button'], .el-icon-arrow-right, .btn-next, .next, i, span"
+        "button.btn-next, .btn-next, button, [role='button'], .next"
     )].find(el => {{
         if (!isVisible(el) || isDisabled(el)) return false;
         const r = el.getBoundingClientRect();
         if (r.width > 80 || r.height > 80) return false;
         const t = norm(el.innerText || el.getAttribute('aria-label') || '');
-        return el.matches('.el-icon-arrow-right, .btn-next') || t === '>' || t === '下一题';
+        return el.matches('.btn-next, .next') || t === '>' || t === '下一题';
     }});
     if (nextEl) nextEl.setAttribute({json.dumps(_MARK_NEXT)}, '1');
 
     return {{
         found: true,
+        activePage,
+        isCurrentAnswered,
         hasClose: Boolean(closeEl),
         hasIcon: Boolean(iconEl),
         hasSubmit: Boolean(submitEl),
         hasOption: Boolean(optEl),
+        hasNextPage: Boolean(nextPageEl),
         hasNext: Boolean(nextEl),
     }};
 }}"""
@@ -270,35 +316,41 @@ async def has_visible_ai_popup(page: Page) -> bool:
         return False
 
 
-async def _click_marked(page: Page, attr: str) -> bool:
-    sel = f"[{attr}='1']"
+async def _trusted_click(page: Page, selector: str) -> bool:
+    """只通过 Playwright 原生鼠标点击触发 isTrusted=true 事件, 不回退 JS click。"""
     locator_fn = getattr(page, "locator", None)
-    if callable(locator_fn):
-        try:
-            loc = locator_fn(sel).first
-            if await loc.count() > 0:
-                try:
-                    await loc.click(timeout=1500)
-                    return True
-                except TargetClosedError:
-                    raise
-                except Exception:
-                    pass
-        except TargetClosedError:
-            raise
-        except Exception:
-            pass
+    if not callable(locator_fn):
+        return False
     try:
-        return bool(
-            await page.evaluate(
-                f"() => {{ const el = document.querySelector({json.dumps(sel)}); "
-                "if (!el) return false; el.click(); return true; }"
-            )
+        loc = locator_fn(selector).first
+        if await loc.count() <= 0:
+            return False
+        await loc.click(timeout=1500)
+        return True
+    except TargetClosedError:
+        raise
+    except Exception as exc:
+        logger.debug_throttled(
+            f"ai_popup:click:{selector}",
+            f"原生点击跳过({selector}): {logger.summarize_exception(exc)}",
         )
+        return False
+
+
+async def _dismiss_blocking_alert(page: Page) -> None:
+    try:
+        if (await page.evaluate(_HAS_UNANSWERED_ALERT_JS)) is True:
+            if not await _trusted_click(
+                page, ".el-message-box__wrapper:visible .el-message-box__headerbtn"
+            ):
+                await _trusted_click(
+                    page, ".el-message-box__wrapper:visible .el-message-box__btns button"
+                )
+            await _wait_ms(page, 250)
     except TargetClosedError:
         raise
     except Exception:
-        return False
+        pass
 
 
 async def _wait_ms(page: Page, ms: int) -> None:
@@ -324,32 +376,55 @@ async def _resume_course_video(page: Page) -> None:
         )
 
 
-async def _try_escape(page: Page) -> None:
-    press_fn = getattr(page, "press", None)
-    if callable(press_fn):
-        try:
-            await press_fn(".el-dialog", "Escape", timeout=1000)
-            return
-        except TargetClosedError:
-            raise
-        except Exception:
-            pass
-    keyboard = getattr(page, "keyboard", None)
-    if keyboard is not None and callable(getattr(keyboard, "press", None)):
-        try:
-            await keyboard.press("Escape")
-        except TargetClosedError:
-            raise
-        except Exception:
-            pass
-
-
 async def _clear_marks(page: Page) -> None:
     try:
         if callable(getattr(page, "evaluate", None)):
             await page.evaluate(_CLEAR_MARKS_JS)
     except Exception:
         pass
+
+
+async def _answer_all_questions(page: Page, max_pages: int = 15) -> bool:
+    """逐页为未作答题目以原生点击选定选项, 全部就绪后返回 True。"""
+    visited: list[str] = []
+    for _ in range(max_pages):
+        await _dismiss_blocking_alert(page)
+        info = await page.evaluate(_INSPECT_AI_POPUP_JS, visited)
+        if not isinstance(info, dict) or not info.get("found"):
+            return True
+
+        active_page = info.get("activePage") or ""
+        if active_page and active_page not in visited:
+            visited.append(active_page)
+
+        if not info.get("isCurrentAnswered") and info.get("hasOption"):
+            await _trusted_click(page, f"[{_MARK_OPT}='1']")
+            await _wait_ms(page, 250)
+            after = await page.evaluate(_INSPECT_AI_POPUP_JS, visited)
+            if (
+                isinstance(after, dict)
+                and after.get("found")
+                and not after.get("isCurrentAnswered")
+                and after.get("hasOption")
+            ):
+                await _trusted_click(page, f"[{_MARK_OPT}='1']")
+                await _wait_ms(page, 250)
+            info = after if isinstance(after, dict) else info
+
+        if info.get("hasSubmit"):
+            await _trusted_click(page, f"[{_MARK_SUBMIT}='1']")
+            await _wait_ms(page, 300)
+
+        if info.get("hasNextPage"):
+            if await _trusted_click(page, f"[{_MARK_PAGE}='1']"):
+                await _wait_ms(page, 250)
+                continue
+        if info.get("hasNext"):
+            if await _trusted_click(page, f"[{_MARK_NEXT}='1']"):
+                await _wait_ms(page, 250)
+                continue
+        return True
+    return False
 
 
 async def dismiss_ai_assistant_popup(page: Page) -> bool:
@@ -360,55 +435,33 @@ async def dismiss_ai_assistant_popup(page: Page) -> bool:
 
     async with _get_lock():
         try:
-            info = await evaluate(_INSPECT_AI_POPUP_JS)
-            if not isinstance(info, dict) or not info.get("found"):
+            if not await has_visible_ai_popup(page):
                 return False
 
-            logger.info("检测到 AI助教小智弹题弹窗, 正在尝试自动关闭.")
+            logger.info("检测到 AI助教小智弹题弹窗, 正在作答并关闭.")
+            await _answer_all_questions(page)
+            await _dismiss_blocking_alert(page)
+
+            info = await evaluate(_INSPECT_AI_POPUP_JS, [])
+            if not isinstance(info, dict) or not info.get("found"):
+                logger.info("AI助教小智弹题弹窗已关闭(作答完成).")
+                logger.event("AI助教弹窗", 结果="已关闭", 方式="作答完成")
+                await _resume_course_video(page)
+                return True
+
             method = None
-
-            # 1. 优先直接点击底部「关闭」按钮 (该弹题不影响作业和考试成绩)
-            if info.get("hasClose") and await _click_marked(page, _MARK_CLOSE):
-                await _wait_ms(page, 350)
+            if info.get("hasClose") and await _trusted_click(page, f"[{_MARK_CLOSE}='1']"):
+                await _wait_ms(page, 400)
+                await _dismiss_blocking_alert(page)
                 if not await has_visible_ai_popup(page):
-                    method = "关闭按钮"
+                    method = "作答后关闭"
 
-            # 2. 若需作答后才能关闭, 选一个选项(最多翻 5 页)/提交后重试「关闭」
-            if method is None:
-                for _ in range(5):
-                    cur = await evaluate(_INSPECT_AI_POPUP_JS)
-                    if not isinstance(cur, dict) or not cur.get("found"):
-                        method = "答题后关闭"
-                        break
-                    acted = False
-                    if cur.get("hasOption"):
-                        acted = await _click_marked(page, _MARK_OPT)
-                        await _wait_ms(page, 200)
-                    if cur.get("hasSubmit"):
-                        acted = await _click_marked(page, _MARK_SUBMIT) or acted
-                        await _wait_ms(page, 300)
-                    if cur.get("hasClose") and await _click_marked(page, _MARK_CLOSE):
-                        await _wait_ms(page, 350)
-                        if not await has_visible_ai_popup(page):
-                            method = "答题后关闭"
-                            break
-                    if cur.get("hasNext") and await _click_marked(page, _MARK_NEXT):
-                        await _wait_ms(page, 250)
-                        continue
-                    if not acted:
-                        break
-
-            # 3. 兜底: 尝试右上角关闭图标与 Escape
-            if method is None:
-                cur = await evaluate(_INSPECT_AI_POPUP_JS)
-                if isinstance(cur, dict) and cur.get("found") and cur.get("hasIcon"):
-                    await _click_marked(page, _MARK_ICON)
-                    await _wait_ms(page, 350)
-                if await has_visible_ai_popup(page):
-                    await _try_escape(page)
-                    await _wait_ms(page, 350)
-                if not await has_visible_ai_popup(page):
-                    method = "关闭图标/Escape"
+            if method is None and info.get("hasIcon"):
+                if await _trusted_click(page, f"[{_MARK_ICON}='1']"):
+                    await _wait_ms(page, 400)
+                    await _dismiss_blocking_alert(page)
+                    if not await has_visible_ai_popup(page):
+                        method = "作答后关闭图标"
 
             if method is not None:
                 logger.info(f"AI助教小智弹题弹窗已关闭({method}).")

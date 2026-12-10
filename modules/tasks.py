@@ -309,6 +309,8 @@ async def skip_questions(page: Page, event_loop) -> None:
             if await dismiss_ai_assistant_popup(page):
                 event_loop.set()
                 continue
+            if await has_visible_ai_popup(page):
+                continue
             ques_element = await page.wait_for_selector(".el-scrollbar__view", state="attached", timeout=1000)
             total_ques = await ques_element.query_selector_all(".number")
             if total_ques:
