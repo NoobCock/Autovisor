@@ -115,7 +115,7 @@ async def learn_lesson(
                 last_activity = time.monotonic()
                 continue
 
-            # 融合共享课 / AI 慕课 / 新版智慧共享课: 随堂练习弹窗或课中练习面板自动选作答+提交。
+            # 融合共享课 / AI 慕课 / 新版智慧共享课 / AI 知识点学习页: 随堂练习弹窗或课中练习面板自动选作答+提交。
             if catalog.handles_ai_exercise and await FusionAdapter.skip_blocking_quizzes(
                 page
             ):
@@ -287,9 +287,19 @@ async def learn_lesson(
                     await asyncio.sleep(1)
                     continue
 
-            show_course_progress(
-                desc="平台记录进度:", cur_time=f"{catalog_progress}%"
-            )
+            if (
+                catalog.progress is None
+                and has_valid_duration(total_time)
+                and isinstance(current_time, (int, float))
+            ):
+                video_pct = max(0, min(int(current_time / total_time * 100), 100))
+                show_course_progress(
+                    desc="视频播放进度:", cur_time=f"{video_pct}%"
+                )
+            else:
+                show_course_progress(
+                    desc="平台记录进度:", cur_time=f"{catalog_progress}%"
+                )
             await asyncio.sleep(0.5)
         except TargetClosedError:
             return paused_time, False, False

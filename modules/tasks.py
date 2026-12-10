@@ -276,6 +276,18 @@ async def skip_questions(page: Page, event_loop) -> None:
                 if await FusionAdapter.skip_blocking_quizzes(page):
                     event_loop.set()
                 continue
+            if "stustudy/aistudy" in page.url.lower():
+                await asyncio.sleep(2)
+                if await FusionAdapter.skip_ai_exercise(page):
+                    event_loop.set()
+                    continue
+                if await has_visible_element(page, (".topic-title",)):
+                    logger.warn("检测到课中弹题,请在浏览器中手动处理.", shift=True)
+                    logger.event("课中弹题", 处理方式="手动", 地址=page.url)
+                    while await has_visible_element(page, (".topic-title",)):
+                        await asyncio.sleep(0.5)
+                    event_loop.set()
+                continue
             if "hike.zhihuishu.com" in page.url:
                 logger.warn("当前课程为新版本,不支持自动答题.", shift=True)
                 logger.event("答题", 结果="跳过", 原因="课程版本不支持")
